@@ -359,16 +359,42 @@ app_mode = st.radio(
     index=0
 )
 
-# Initialize MediaPipe wrapper (shared across modes)
-detector = HandDetector(
-    min_detection_confidence=confidence_slider,
-    min_tracking_confidence=tracking_slider
-)
+# Initialize MediaPipe wrapper safely (shared across modes)
+detector = None
+mediapipe_error = None
+
+try:
+    detector = HandDetector(
+        min_detection_confidence=confidence_slider,
+        min_tracking_confidence=tracking_slider
+    )
+except Exception as e:
+    mediapipe_error = e
+
 recognizer = GestureRecognizer()
 
 # Pre-allocating dashboard containers
 frame_placeholder = st.empty()
 stats_placeholder = st.empty()
+
+# Halt execution gracefully if MediaPipe failed to load
+if mediapipe_error is not None:
+    st.error("⚠️ System Dependency Error")
+    st.markdown(
+        f"""
+        <div class="sidebar-card" style="color: #ff5555; border: 1px solid #ff5555; font-size: 0.85rem; line-height: 1.5; padding: 1rem; border-radius: 4px;">
+            <strong>Details:</strong> <code>{str(mediapipe_error)}</code><br><br>
+            <strong>Why this happens:</strong><br>
+            MediaPipe's C++ bindings require graphics libraries (like OpenGL) which are currently missing on the host server. We have added the packages to <code>packages.txt</code>, but Streamlit Cloud might be using a cached container from your previous run.<br><br>
+            <strong>How to Fix:</strong><br>
+            1. Click the <strong>Manage app</strong> button in the bottom-right corner of this page.<br>
+            2. Click the <strong>three dots (...)</strong> at the top of the terminal logs console.<br>
+            3. Click <strong>Reboot app</strong> to force a clean rebuild with the new packages.
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+    st.stop()
 
 
 # --- MODE 1: UPLOAD IMAGE ---
