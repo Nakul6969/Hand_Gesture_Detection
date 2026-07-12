@@ -1,13 +1,15 @@
 """Main Streamlit Application.
 
 Provides a real-time web interface for hand gesture recognition, supporting
-live webcam streams (local-only), image uploads, and video uploads.
+live webcam streams (WebRTC for cloud, OpenCV fallback for local),
+image uploads, and video uploads.
 Classy black and white theme, optimized for mobile screens.
 """
 
 import time
 import os
 import tempfile
+import threading
 import numpy as np
 import streamlit as st
 import cv2
@@ -19,6 +21,74 @@ from src.camera import VideoCamera
 from src.hand_detector import HandDetector
 from src.gesture_recognition import GestureRecognizer
 from src.utils import FPSCounter
+
+# Safely import streamlit_webrtc for WebRTC streaming (supports local and cloud deployment)
+try:
+    from streamlit_webrtc import webrtc_streamer, WebRtcMode, RTCConfiguration
+    import av
+    webrtc_available = True
+    
+    class VideoProcessor:
+        """Processes real-time video frames from WebRTC background threads."""
+        
+        def __init__(self, detector, recognizer, show_landmarks):
+            self.detector = detector
+            self.recognizer = recognizer
+            self.show_landmarks = show_landmarks
+            self.gesture_name = "No Hand Detected"
+            self.confidence = 0.0
+            self.g_emoji = "💤"
+            self.fps = 0.0
+            self.lock = threading.Lock()
+            self.fps_counter = FPSCounter()
+
+        def recv(self, frame: av.VideoFrame) -> av.VideoFrame:
+            # Convert WebRTC video frame to OpenCV BGR format
+            img = frame.to_ndarray(format="bgr24")
+            
+            # Mirror the frame horizontally for natural user interaction
+            img = cv2.flip(img, 1)
+            f_h, f_w, _ = img.shape
+            
+            # Run MediaPipe Hands
+            self.detector.process(img)
+            hands = self.detector.get_hands(f_w, f_h)
+            
+            current_gesture = "No Hand Detected"
+            confidence = 0.0
+            g_emoji = "💤"
+            
+            if len(hands) > 0:
+                primary_hand = hands[0]
+                landmarks = primary_hand["landmarks"]
+                handedness = primary_hand["handedness"]
+                
+                # INVERT HANDEDNESS FOR DISPLAY (Since the camera frame is mirrored)
+                handedness = "Left" if handedness == "Right" else "Right"
+                
+                current_gesture, confidence = self.recognizer.recognize(landmarks, handedness)
+                if current_gesture in GESTURES:
+                    g_emoji = GESTURES[current_gesture]["emoji"]
+                else:
+                    g_emoji = "❓"
+                    
+                # Overlay landmarks if requested
+                if self.show_landmarks:
+                    img = self.detector.draw_landmarks(img, hands)
+                    
+            current_fps = self.fps_counter.update()
+            
+            # Update telemetry values safely across threads
+            with self.lock:
+                self.gesture_name = current_gesture
+                self.confidence = confidence
+                self.g_emoji = g_emoji
+                self.fps = current_fps
+                
+            return av.VideoFrame.from_ndarray(img, format="bgr24")
+            
+except ImportError:
+    webrtc_available = False
 
 # 1. Page Config - Optimized for mobile: centered layout and collapsed sidebar by default
 st.set_page_config(
@@ -257,7 +327,7 @@ st.markdown(
 if "camera_running" not in st.session_state:
     st.session_state.camera_running = False
 
-# Callbacks for starting/stopping webcam
+# Callbacks for starting/stopping OpenCV webcam
 def start_camera_callback():
     st.session_state.camera_running = True
 
@@ -338,8 +408,8 @@ with st.sidebar:
     st.markdown(
         """
         <div class="sidebar-card" style="font-size: 0.75rem; line-height: 1.4; color: #666666;">
-            <strong>Frameworks:</strong> Streamlit, MediaPipe, OpenCV, NumPy<br>
-            <strong>Version:</strong> v1.0.1 (Dual-API Engine)<br>
+            <strong>Frameworks:</strong> Streamlit, MediaPipe, OpenCV, NumPy, WebRTC<br>
+            <strong>Version:</strong> v1.1.0 (WebRTC Engine)<br>
             <strong>Execution:</strong> Cloud Web / Local Webcam
         </div>
         """,
@@ -355,8 +425,8 @@ st.markdown('<div class="subtitle">Hand tracking & classification</div>', unsafe
 # Input Mode Selector at the top
 app_mode = st.radio(
     "Select Input Mode",
-    options=["Upload Image", "Upload Video", "Live Webcam (Local Only)"],
-    index=0
+    options=["Upload Image", "Upload Video", "Live Webcam"],
+    index=2 # Default to Live Webcam
 )
 
 # Initialize MediaPipe wrapper safely (shared across modes)
@@ -399,17 +469,14 @@ if mediapipe_error is not None:
 
 # --- MODE 1: UPLOAD IMAGE ---
 if app_mode == "Upload Image":
-    # Ensure webcam state is closed
     st.session_state.camera_running = False
     
     uploaded_file = st.file_uploader("Upload a Photo", type=["jpg", "jpeg", "png"])
     
     if uploaded_file is not None:
-        # Load image
         img = Image.open(uploaded_file)
         frame = np.array(img)
         
-        # If image is RGBA, convert to RGB, then BGR for OpenCV compatibility
         if frame.shape[-1] == 4:
             frame = cv2.cvtColor(frame, cv2.COLOR_RGBA2BGR)
         else:
@@ -417,7 +484,6 @@ if app_mode == "Upload Image":
             
         f_h, f_w, _ = frame.shape
         
-        # Run detection (Image mode is NOT mirrored)
         detector.process(frame)
         hands = detector.get_hands(f_w, f_h)
         
@@ -428,7 +494,7 @@ if app_mode == "Upload Image":
         if len(hands) > 0:
             primary_hand = hands[0]
             landmarks = primary_hand["landmarks"]
-            handedness = primary_hand["handedness"] # Correct physical handedness
+            handedness = primary_hand["handedness"]
             
             current_gesture, confidence = recognizer.recognize(landmarks, handedness)
             if current_gesture in GESTURES:
@@ -439,11 +505,9 @@ if app_mode == "Upload Image":
             if show_landmarks:
                 frame = detector.draw_landmarks(frame, hands)
                 
-        # Render image
         _, jpeg_buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
         frame_placeholder.image(jpeg_buffer.tobytes(), use_container_width=True)
         
-        # Display statistics
         stats_html = f"""
         <div class="stats-grid">
             <div class="telemetry-card">
@@ -462,7 +526,6 @@ if app_mode == "Upload Image":
         """
         stats_placeholder.markdown(stats_html, unsafe_allow_html=True)
     else:
-        # Show introduction banner when empty
         banner_path = os.path.join("assets", "banner.jpg")
         if os.path.exists(banner_path):
             try:
@@ -474,13 +537,11 @@ if app_mode == "Upload Image":
 
 # --- MODE 2: UPLOAD VIDEO ---
 elif app_mode == "Upload Video":
-    # Ensure webcam state is closed
     st.session_state.camera_running = False
     
     uploaded_file = st.file_uploader("Upload a Video file", type=["mp4", "mov", "avi"])
     
     if uploaded_file is not None:
-        # Save video to a temporary file
         tfile = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
         tfile.write(uploaded_file.read())
         tfile.close()
@@ -498,7 +559,6 @@ elif app_mode == "Upload Video":
                 frame_count += 1
                 f_h, f_w, _ = frame.shape
                 
-                # Process landmarks (Video uploads are NOT mirrored)
                 detector.process(frame)
                 hands = detector.get_hands(f_w, f_h)
                 
@@ -509,7 +569,7 @@ elif app_mode == "Upload Video":
                 if len(hands) > 0:
                     primary_hand = hands[0]
                     landmarks = primary_hand["landmarks"]
-                    handedness = primary_hand["handedness"] # Correct physical handedness
+                    handedness = primary_hand["handedness"]
                     
                     current_gesture, confidence = recognizer.recognize(landmarks, handedness)
                     if current_gesture in GESTURES:
@@ -522,7 +582,6 @@ elif app_mode == "Upload Video":
                         
                 current_fps = fps_counter.update()
                 
-                # Compress and stream
                 _, jpeg_buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
                 frame_placeholder.image(jpeg_buffer.tobytes(), use_container_width=True)
                 
@@ -548,13 +607,11 @@ elif app_mode == "Upload Video":
                 time.sleep(0.005)
         finally:
             cap.release()
-            # Delete temporary file
             try:
                 os.unlink(tfile.name)
             except Exception:
                 pass
     else:
-        # Show introduction banner when empty
         banner_path = os.path.join("assets", "banner.jpg")
         if os.path.exists(banner_path):
             try:
@@ -564,63 +621,60 @@ elif app_mode == "Upload Video":
                 pass
 
 
-# --- MODE 3: LIVE WEBCAM ---
-elif app_mode == "Live Webcam (Local Only)":
-    # Camera Control Status Bar
-    status_class = "status-active" if st.session_state.camera_running else "status-inactive"
-    status_label = "Live Stream" if st.session_state.camera_running else "Offline"
-    st.markdown(
-        f"""
-        <div class="status-wrapper">
-            <div class="status-container">
-                <span class="status-dot {status_class}"></span>
-                <span class="status-text">{status_label}</span>
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-    # Start / Stop Buttons
-    if not st.session_state.camera_running:
-        st.button(
-            "Start Live Stream", 
-            on_click=start_camera_callback, 
-            use_container_width=True,
-            type="primary"
+# --- MODE 3: LIVE WEBCAM (WebRTC on Web, OpenCV fallback for Local) ---
+elif app_mode == "Live Webcam":
+    # 3.1 WebRTC Streaming (Ideal for cloud deployment)
+    if webrtc_available:
+        # Hide the traditional start/stop buttons as WebRTC controls itself via browser interface
+        RTC_CONFIGURATION = RTCConfiguration(
+            {"iceServers": [{"urls": ["stun:stun.l.google.com:19302", "stun:stun1.l.google.com:19302"]}]}
         )
-    else:
-        st.button(
-            "Terminate Stream", 
-            on_click=stop_camera_callback, 
-            use_container_width=True
-        )
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    # Static cards and warning when camera is off
-    if not st.session_state.camera_running:
-        # Check if running in Streamlit Cloud (headless / remote server)
-        is_cloud = os.environ.get("STREAMLIT_SERVER_PORT") is None or os.environ.get("HOSTNAME") is not None
         
-        if is_cloud:
-            st.warning(
-                "⚠️ **Webcam Access Limitation**: Streamlit Cloud runs on a remote server and "
-                "cannot access your computer's local webcam. To test the live webcam stream, "
-                "please run this app locally (`streamlit run app.py`). "
-                "To test in the cloud, please use the **Upload Image** or **Upload Video** modes above!"
-            )
+        # Render the browser camera streamer widget
+        ctx = webrtc_streamer(
+            key="hand-gesture-recognition-webrtc",
+            mode=WebRtcMode.SENDRECV,
+            rtc_configuration=RTC_CONFIGURATION,
+            video_processor_factory=lambda: VideoProcessor(detector, recognizer, show_landmarks),
+            media_stream_constraints={"video": True, "audio": False},
+            async_processing=True
+        )
+        
+        # In the main thread, dynamically update settings in the background thread processor
+        if ctx.video_processor:
+            # Sync parameters dynamically
+            ctx.video_processor.detector = detector
+            ctx.video_processor.show_landmarks = show_landmarks
             
-        # Show introduction banner
-        banner_path = os.path.join("assets", "banner.jpg")
-        if os.path.exists(banner_path):
-            try:
-                banner_img = Image.open(banner_path)
-                frame_placeholder.image(banner_img, use_container_width=True)
-            except Exception:
-                pass
-
-        with stats_placeholder.container():
+            # Render live telemetry cards
+            stats_empty = st.empty()
+            while ctx.state.playing:
+                with ctx.video_processor.lock:
+                    g_name = ctx.video_processor.gesture_name
+                    conf = ctx.video_processor.confidence
+                    emoji = ctx.video_processor.g_emoji
+                    fps = ctx.video_processor.fps
+                    
+                stats_html = f"""
+                <div class="stats-grid">
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Gesture Detected</span>
+                        <h2 class="telemetry-value">{emoji} {g_name}</h2>
+                    </div>
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Confidence</span>
+                        <h2 class="telemetry-value">{conf:.1%}</h2>
+                    </div>
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Performance</span>
+                        <h2 class="telemetry-value">{fps:.1f} FPS</h2>
+                    </div>
+                </div>
+                """
+                stats_empty.markdown(stats_html, unsafe_allow_html=True)
+                time.sleep(0.1) # Refresh telemetry every 100ms
+        else:
+            # Offline State
             st.markdown(
                 """
                 <div class="stats-grid">
@@ -640,93 +694,147 @@ elif app_mode == "Live Webcam (Local Only)":
                 """,
                 unsafe_allow_html=True
             )
+            
+    # 3.2 OpenCV Webcam Stream (Fallback for local environment)
+    else:
+        # Camera Control Status Bar
+        status_class = "status-active" if st.session_state.camera_running else "status-inactive"
+        status_label = "Live Stream" if st.session_state.camera_running else "Offline"
+        st.markdown(
+            f"""
+            <div class="status-wrapper">
+                <div class="status-container">
+                    <span class="status-dot {status_class}"></span>
+                    <span class="status-text">{status_label}</span>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
-    # Real-Time Webcam Loop
-    if st.session_state.camera_running:
-        camera = VideoCamera()
-        if not camera.start():
-            st.error("Failed to connect to webcam! Ensure your camera is connected and not occupied by another program.")
-            st.session_state.camera_running = False
-            st.rerun()
+        # Start / Stop Buttons
+        if not st.session_state.camera_running:
+            st.button(
+                "Start Live Stream", 
+                on_click=start_camera_callback, 
+                use_container_width=True,
+                type="primary"
+            )
+        else:
+            st.button(
+                "Terminate Stream", 
+                on_click=stop_camera_callback, 
+                use_container_width=True
+            )
 
-        fps_counter = FPSCounter()
+        st.markdown("<br>", unsafe_allow_html=True)
 
-        try:
-            frame_count = 0
-            while st.session_state.camera_running:
-                success, frame = camera.read_frame()
-                if not success or frame is None:
-                    st.warning("Frame read timeout. Restarting connection...")
-                    break
+        if not st.session_state.camera_running:
+            # Show introduction banner
+            banner_path = os.path.join("assets", "banner.jpg")
+            if os.path.exists(banner_path):
+                try:
+                    banner_img = Image.open(banner_path)
+                    frame_placeholder.image(banner_img, use_container_width=True)
+                except Exception:
+                    pass
 
-                frame_count += 1
-
-                # Mirror image for natural user interaction
-                frame = cv2.flip(frame, 1)
-                f_h, f_w, _ = frame.shape
-
-                # Run MediaPipe Hands
-                detector.process(frame)
-                hands = detector.get_hands(f_w, f_h)
-
-                # Default parameters
-                current_gesture = "No Hand Detected"
-                confidence = 0.0
-                g_emoji = "💤"
-
-                if len(hands) > 0:
-                    # Run rule-based model on the primary hand detected (first index)
-                    primary_hand = hands[0]
-                    landmarks = primary_hand["landmarks"]
-                    handedness = primary_hand["handedness"]
-
-                    # INVERT HANDEDNESS FOR DISPLAY (Since the camera frame is mirrored)
-                    handedness = "Left" if handedness == "Right" else "Right"
-
-                    current_gesture, confidence = recognizer.recognize(landmarks, handedness)
-                    
-                    if current_gesture in GESTURES:
-                        g_emoji = GESTURES[current_gesture]["emoji"]
-                    else:
-                        g_emoji = "❓"
-
-                    # Overlay landmarks if toggled
-                    if show_landmarks:
-                        frame = detector.draw_landmarks(frame, hands)
-
-                # Update FPS readings
-                current_fps = fps_counter.update()
-
-                # Compress and stream
-                _, jpeg_buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
-                frame_placeholder.image(jpeg_buffer.tobytes(), use_container_width=True)
-
-                # Throttle stats updates to avoid WebSocket network congestion
-                if frame_count % 4 == 0 or frame_count == 1:
-                    stats_html = f"""
+            with stats_placeholder.container():
+                st.markdown(
+                    """
                     <div class="stats-grid">
                         <div class="telemetry-card">
                             <span class="telemetry-label">Gesture Detected</span>
-                            <h2 class="telemetry-value">{g_emoji} {current_gesture}</h2>
+                            <h2 class="telemetry-value" style="color: #444444;">💤 Offline</h2>
                         </div>
                         <div class="telemetry-card">
                             <span class="telemetry-label">Confidence</span>
-                            <h2 class="telemetry-value">{confidence:.1%}</h2>
+                            <h2 class="telemetry-value">0.0%</h2>
                         </div>
                         <div class="telemetry-card">
                             <span class="telemetry-label">Performance</span>
-                            <h2 class="telemetry-value">{current_fps:.1f} FPS</h2>
+                            <h2 class="telemetry-value">0.0 FPS</h2>
                         </div>
                     </div>
-                    """
-                    stats_placeholder.markdown(stats_html, unsafe_allow_html=True)
+                    """,
+                    unsafe_allow_html=True
+                )
 
-                # Short sleep to prevent CPU hogging and yield execution thread
-                time.sleep(0.005)
+        # Real-Time Webcam Loop
+        if st.session_state.camera_running:
+            camera = VideoCamera()
+            if not camera.start():
+                st.error("Failed to connect to webcam! Ensure your camera is connected and not occupied by another program.")
+                st.session_state.camera_running = False
+                st.rerun()
 
-        except Exception as e:
-            st.error(f"Engine Exception: {e}")
-        finally:
-            # Guarantee resources are cleaned up
-            camera.release()
-            detector.close()
+            fps_counter = FPSCounter()
+
+            try:
+                frame_count = 0
+                while st.session_state.camera_running:
+                    success, frame = camera.read_frame()
+                    if not success or frame is None:
+                        st.warning("Frame read timeout. Restarting connection...")
+                        break
+
+                    frame_count += 1
+
+                    frame = cv2.flip(frame, 1)
+                    f_h, f_w, _ = frame.shape
+
+                    detector.process(frame)
+                    hands = detector.get_hands(f_w, f_h)
+
+                    current_gesture = "No Hand Detected"
+                    confidence = 0.0
+                    g_emoji = "💤"
+
+                    if len(hands) > 0:
+                        primary_hand = hands[0]
+                        landmarks = primary_hand["landmarks"]
+                        handedness = primary_hand["handedness"]
+
+                        handedness = "Left" if handedness == "Right" else "Right"
+
+                        current_gesture, confidence = recognizer.recognize(landmarks, handedness)
+                        
+                        if current_gesture in GESTURES:
+                            g_emoji = GESTURES[current_gesture]["emoji"]
+                        else:
+                            g_emoji = "❓"
+
+                        if show_landmarks:
+                            frame = detector.draw_landmarks(frame, hands)
+
+                    current_fps = fps_counter.update()
+
+                    _, jpeg_buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+                    frame_placeholder.image(jpeg_buffer.tobytes(), use_container_width=True)
+
+                    if frame_count % 4 == 0 or frame_count == 1:
+                        stats_html = f"""
+                        <div class="stats-grid">
+                            <div class="telemetry-card">
+                                <span class="telemetry-label">Gesture Detected</span>
+                                <h2 class="telemetry-value">{g_emoji} {current_gesture}</h2>
+                            </div>
+                            <div class="telemetry-card">
+                                <span class="telemetry-label">Confidence</span>
+                                <h2 class="telemetry-value">{confidence:.1%}</h2>
+                            </div>
+                            <div class="telemetry-card">
+                                <span class="telemetry-label">Performance</span>
+                                <h2 class="telemetry-value">{current_fps:.1f} FPS</h2>
+                            </div>
+                        </div>
+                        """
+                        stats_placeholder.markdown(stats_html, unsafe_allow_html=True)
+
+                    time.sleep(0.005)
+
+            except Exception as e:
+                st.error(f"Engine Exception: {e}")
+            finally:
+                camera.release()
+                detector.close()
