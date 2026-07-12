@@ -1,0 +1,505 @@
+"""Main Streamlit Application.
+
+Provides a real-time web interface for hand gesture recognition, displaying
+webcam feeds, landmarks overlays, performance metrics, and gesture classifications.
+Classy black and white theme, optimized for mobile screens.
+"""
+
+import time
+import os
+import streamlit as st
+import cv2
+from PIL import Image
+
+# Import source components
+from src.config import PAGE_TITLE, PAGE_ICON, GESTURES, COLOR_PALETTE
+from src.camera import VideoCamera
+from src.hand_detector import HandDetector
+from src.gesture_recognition import GestureRecognizer
+from src.utils import FPSCounter
+
+# 1. Page Config - Optimized for mobile: centered layout and collapsed sidebar by default
+st.set_page_config(
+    page_title=PAGE_TITLE,
+    page_icon=PAGE_ICON,
+    layout="centered",
+    initial_sidebar_state="collapsed"
+)
+
+# 2. Inject Custom Premium Black & White CSS Styles
+st.markdown(
+    f"""
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,400&display=swap');
+    
+    /* Core Typography & Layout */
+    html, body, [data-testid="stAppViewContainer"], [data-testid="stSidebar"] {{
+        font-family: 'Inter', sans-serif;
+        background-color: #000000;
+        color: #ffffff;
+    }}
+    
+    /* Custom Header Styling (Editorial Black & White Serif) */
+    .classy-header {{
+        font-family: 'Playfair Display', serif;
+        color: #ffffff;
+        font-size: 2.2rem;
+        font-weight: 700;
+        margin-bottom: 0.1rem;
+        letter-spacing: -0.01em;
+        text-transform: uppercase;
+        text-align: center;
+    }}
+    
+    .subtitle {{
+        font-family: 'Inter', sans-serif;
+        color: #777777;
+        font-size: 0.85rem;
+        text-align: center;
+        margin-bottom: 1.5rem;
+        text-transform: uppercase;
+        letter-spacing: 0.15em;
+        font-weight: 400;
+    }}
+    
+    /* Mobile-first responsive Grid for Telemetry Cards */
+    .stats-grid {{
+        display: grid;
+        grid-template-columns: 1fr; /* 1 column on mobile screens */
+        gap: 12px;
+        margin-bottom: 20px;
+    }}
+    
+    @media (min-width: 580px) {{
+        .stats-grid {{
+            grid-template-columns: 1fr 1fr 1fr; /* 3 columns on tablet/desktop */
+        }}
+    }}
+    
+    /* Minimalist Classy Cards */
+    .telemetry-card {{
+        background-color: #0a0a0a;
+        border-radius: 4px;
+        padding: 1rem;
+        border: 1px solid #1a1a1a;
+        text-align: center;
+        transition: border-color 0.3s ease;
+    }}
+    
+    .telemetry-card:hover {{
+        border-color: #ffffff;
+    }}
+    
+    .telemetry-label {{
+        font-size: 0.7rem;
+        color: #777777;
+        text-transform: uppercase;
+        letter-spacing: 0.12em;
+        font-weight: 600;
+        margin-bottom: 0.4rem;
+        display: block;
+    }}
+    
+    .telemetry-value {{
+        font-size: 1.5rem;
+        font-weight: 600;
+        margin: 0;
+        color: #ffffff;
+    }}
+    
+    /* Centered Camera Status Indicator */
+    .status-wrapper {{
+        display: flex;
+        justify-content: center;
+        margin-bottom: 1.2rem;
+    }}
+    
+    .status-container {{
+        display: inline-flex;
+        align-items: center;
+        background-color: #0a0a0a;
+        padding: 0.4rem 0.8rem;
+        border-radius: 4px;
+        border: 1px solid #1a1a1a;
+    }}
+    
+    .status-dot {{
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        margin-right: 8px;
+        display: inline-block;
+    }}
+    
+    .status-active {{
+        background-color: #ffffff;
+        box-shadow: 0 0 10px #ffffff;
+        animation: pulse-glow-white 1.5s infinite alternate;
+    }}
+    
+    .status-inactive {{
+        background-color: #333333;
+        box-shadow: none;
+    }}
+    
+    .status-text {{
+        font-size: 0.75rem;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.08em;
+        color: #888888;
+    }}
+    
+    /* Pulsing Animation */
+    @keyframes pulse-glow-white {{
+        0% {{
+            transform: scale(0.9);
+            opacity: 0.5;
+        }}
+        100% {{
+            transform: scale(1.1);
+            opacity: 1;
+        }}
+    }}
+    
+    /* Elegant Button Overrides (Classy Outlines & Solid White) */
+    .stButton > button {{
+        border-radius: 4px !important;
+        border: 1px solid #ffffff !important;
+        background-color: #000000 !important;
+        color: #ffffff !important;
+        font-weight: 600 !important;
+        letter-spacing: 0.1em !important;
+        text-transform: uppercase !important;
+        font-size: 0.8rem !important;
+        padding: 0.5rem 1rem !important;
+        transition: all 0.3s ease !important;
+        margin-bottom: 8px !important;
+    }}
+    
+    .stButton > button:hover {{
+        background-color: #ffffff !important;
+        color: #000000 !important;
+    }}
+    
+    .stButton > button[kind="primary"] {{
+        background-color: #ffffff !important;
+        color: #000000 !important;
+    }}
+    
+    .stButton > button[kind="primary"]:hover {{
+        background-color: #000000 !important;
+        color: #ffffff !important;
+    }}
+    
+    /* Styled Sidebar Cards */
+    .sidebar-card {{
+        background-color: #050505;
+        border-radius: 4px;
+        padding: 0.8rem;
+        border: 1px solid #111111;
+        margin-bottom: 1rem;
+    }}
+    
+    .sidebar-gesture-row {{
+        display: flex;
+        align-items: center;
+        margin-bottom: 0.5rem;
+        padding-bottom: 0.5rem;
+        border-bottom: 1px solid #111111;
+    }}
+    
+    .sidebar-gesture-row:last-child {{
+        border-bottom: none;
+        margin-bottom: 0;
+        padding-bottom: 0;
+    }}
+    
+    .sidebar-emoji {{
+        font-size: 1.2rem;
+        margin-right: 10px;
+    }}
+    
+    .sidebar-name {{
+        font-weight: 600;
+        font-size: 0.85rem;
+        color: #ffffff;
+    }}
+    
+    /* Streamlit layout override padding */
+    .block-container {{
+        padding-top: 2rem !important;
+        padding-bottom: 2rem !important;
+        max-width: 550px !important; /* Forces narrow mobile-screen feel even on desktop */
+    }}
+    </style>
+    """,
+    unsafe_allow_html=True
+)
+
+# 3. Session State Initializations
+if "camera_running" not in st.session_state:
+    st.session_state.camera_running = False
+
+# Callbacks for starting/stopping
+def start_camera_callback():
+    st.session_state.camera_running = True
+
+def stop_camera_callback():
+    st.session_state.camera_running = False
+
+
+# 4. Sidebar Layout (Collapsible, holds advanced settings)
+with st.sidebar:
+    # Logo placement
+    logo_path = os.path.join("assets", "logo.png")
+    if os.path.exists(logo_path):
+        try:
+            logo_img = Image.open(logo_path)
+            st.image(logo_img, width=100)
+        except Exception:
+            pass
+            
+    st.markdown("### AI Gesture Dashboard")
+    st.markdown("---")
+    
+    # 4.1 Camera & Detection Settings
+    st.markdown("### ⚙️ Engine Settings")
+    
+    confidence_slider = st.slider(
+        "Landmark Detection Confidence",
+        min_value=0.1,
+        max_value=1.0,
+        value=0.5,
+        step=0.05,
+        help="MediaPipe detection model threshold."
+    )
+    
+    tracking_slider = st.slider(
+        "Landmark Tracking Confidence",
+        min_value=0.1,
+        max_value=1.0,
+        value=0.5,
+        step=0.05,
+        help="MediaPipe landmark tracking persistence threshold."
+    )
+    
+    show_landmarks = st.toggle(
+        "Draw Landmarking Overlay",
+        value=True,
+        help="Toggle drawing bones and joint nodes over hands."
+    )
+    
+    st.markdown("---")
+    
+    # 4.2 Supported Gestures Display
+    st.markdown("### 🔮 Supported Gestures")
+    gesture_list_html = ""
+    for g_name, g_meta in GESTURES.items():
+        gesture_list_html += f"""
+        <div class="sidebar-gesture-row">
+            <span class="sidebar-emoji">{g_meta['emoji']}</span>
+            <div>
+                <div class="sidebar-name">{g_name}</div>
+                <div style="font-size: 0.7rem; color: #666666;">{g_meta['description']}</div>
+            </div>
+        </div>
+        """
+        
+    st.markdown(
+        f"""
+        <div class="sidebar-card">
+            {gesture_list_html}
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+    
+    st.markdown("---")
+    
+    # 4.3 Tech Stack & About
+    st.markdown("### 📚 Project Metadata")
+    st.markdown(
+        """
+        <div class="sidebar-card" style="font-size: 0.75rem; line-height: 1.4; color: #666666;">
+            <strong>Frameworks:</strong> Streamlit, MediaPipe, OpenCV, NumPy<br>
+            <strong>Version:</strong> v1.0.0 (Rule-Based Engine)<br>
+            <strong>Execution:</strong> Real-time Local Webcam Loop
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# 5. Main Panel Layout (Optimized for Mobile Screens)
+# Header with classy serif title
+st.markdown('<div class="classy-header">Gesture Control</div>', unsafe_allow_html=True)
+st.markdown('<div class="subtitle">Hand tracking & classification</div>', unsafe_allow_html=True)
+
+# Camera Control Status Bar
+status_class = "status-active" if st.session_state.camera_running else "status-inactive"
+status_label = "Live Stream" if st.session_state.camera_running else "Offline"
+st.markdown(
+    f"""
+    <div class="status-wrapper">
+        <div class="status-container">
+            <span class="status-dot {status_class}"></span>
+            <span class="status-text">{status_label}</span>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+
+# Start / Stop Buttons (Stacked vertically to be extremely tap-friendly on mobile)
+if not st.session_state.camera_running:
+    st.button(
+        "Start Live Stream", 
+        on_click=start_camera_callback, 
+        use_container_width=True,
+        type="primary"
+    )
+else:
+    st.button(
+        "Terminate Stream", 
+        on_click=stop_camera_callback, 
+        use_container_width=True
+    )
+
+st.markdown("<br>", unsafe_allow_html=True)
+
+# Pre-allocating dashboard containers
+frame_placeholder = st.empty()
+stats_placeholder = st.empty()
+
+# Static cards when camera is off
+if not st.session_state.camera_running:
+    # Banner image placement (optional UI touch) - only shown when offline to keep mobile clean
+    banner_path = os.path.join("assets", "banner.jpg")
+    if os.path.exists(banner_path):
+        try:
+            banner_img = Image.open(banner_path)
+            st.image(banner_img, use_container_width=True)
+        except Exception:
+            pass
+
+    with stats_placeholder.container():
+        st.markdown(
+            """
+            <div class="stats-grid">
+                <div class="telemetry-card">
+                    <span class="telemetry-label">Gesture Detected</span>
+                    <h2 class="telemetry-value" style="color: #444444;">💤 Offline</h2>
+                </div>
+                <div class="telemetry-card">
+                    <span class="telemetry-label">Confidence</span>
+                    <h2 class="telemetry-value">0.0%</h2>
+                </div>
+                <div class="telemetry-card">
+                    <span class="telemetry-label">Performance</span>
+                    <h2 class="telemetry-value">0.0 FPS</h2>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+# 6. Real-Time Camera Loop
+if st.session_state.camera_running:
+    # Initialize Camera controller
+    camera = VideoCamera()
+    if not camera.start():
+        st.error("Failed to connect to webcam! Ensure your camera is connected and not occupied by another program.")
+        st.session_state.camera_running = False
+        st.rerun()
+
+    # Initialize MediaPipe wrapper (detection parameters read from sidebar)
+    detector = HandDetector(
+        min_detection_confidence=confidence_slider,
+        min_tracking_confidence=tracking_slider
+    )
+    
+    # Initialize classification engine
+    recognizer = GestureRecognizer()
+    
+    # FPS utility tracker
+    fps_counter = FPSCounter()
+
+    try:
+        # Loop runs while streamlit state is active
+        frame_count = 0
+        while st.session_state.camera_running:
+            success, frame = camera.read_frame()
+            if not success or frame is None:
+                st.warning("Frame read timeout. Restarting connection...")
+                break
+
+            frame_count += 1
+
+            # Mirror image for natural user interaction
+            frame = cv2.flip(frame, 1)
+            f_h, f_w, _ = frame.shape
+
+            # Run MediaPipe Hands
+            detector.process(frame)
+            hands = detector.get_hands(f_w, f_h)
+
+            # Default parameters
+            current_gesture = "No Hand Detected"
+            confidence = 0.0
+            g_emoji = "💤"
+
+            if len(hands) > 0:
+                # Run rule-based model on the primary hand detected (first index)
+                primary_hand = hands[0]
+                landmarks = primary_hand["landmarks"]
+                handedness = primary_hand["handedness"]
+
+                current_gesture, confidence = recognizer.recognize(landmarks, handedness)
+                
+                if current_gesture in GESTURES:
+                    g_emoji = GESTURES[current_gesture]["emoji"]
+                else:
+                    g_emoji = "❓"
+
+                # Overlay landmarks if toggled
+                if show_landmarks:
+                    frame = detector.draw_landmarks(frame, hands)
+
+            # Update FPS readings
+            current_fps = fps_counter.update()
+
+            # Compress directly to JPEG using OpenCV (highly optimized C++ compressor)
+            # This avoids Streamlit converting raw numpy arrays via PIL, saving massive CPU cycles
+            _, jpeg_buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 70])
+            frame_placeholder.image(jpeg_buffer.tobytes(), use_container_width=True)
+
+            # Throttle stats updates to avoid WebSocket/React network congestion
+            if frame_count % 4 == 0 or frame_count == 1:
+                stats_html = f"""
+                <div class="stats-grid">
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Gesture Detected</span>
+                        <h2 class="telemetry-value">{g_emoji} {current_gesture}</h2>
+                    </div>
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Confidence</span>
+                        <h2 class="telemetry-value">{confidence:.1%}</h2>
+                    </div>
+                    <div class="telemetry-card">
+                        <span class="telemetry-label">Performance</span>
+                        <h2 class="telemetry-value">{current_fps:.1f} FPS</h2>
+                    </div>
+                </div>
+                """
+                stats_placeholder.markdown(stats_html, unsafe_allow_html=True)
+
+            # Short sleep to prevent CPU hogging and yield execution thread
+            time.sleep(0.005)
+
+    except Exception as e:
+        st.error(f"Engine Exception: {e}")
+    finally:
+        # Guarantee resources are cleaned up
+        camera.release()
+        detector.close()
